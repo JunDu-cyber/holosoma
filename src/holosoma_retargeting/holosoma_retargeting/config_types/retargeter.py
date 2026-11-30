@@ -221,6 +221,16 @@ class RetargeterConfig:
     mesh_terrain: MeshTerrainConfig = field(default_factory=MeshTerrainConfig)
     """Configuration for terrain surface points in the interaction mesh."""
 
+    variant: Literal["baseline", "mesh_only"] = "baseline"
+    """Named preset applied at CLI load time (robot_retarget.main()):
+    "baseline" keeps every default; "mesh_only" enables the OmniRetarget
+    mesh-only placement variant - mesh_terrain.enable=True (source_scale
+    "world"), body_anchor.enable=False, trunk_orient.enable=True,
+    activate_foot_sticking=False. The preset is applied first, so explicit
+    CLI flags still override it (e.g. --retargeter.mesh-terrain.source-scale
+    human works on top of the preset). A single string flag also sidesteps
+    tyro not accepting value-form booleans on older versions."""
+
     w_nominal_tracking_init: float = 5.0
     """Initial weight for nominal tracking cost."""
 

@@ -820,6 +820,29 @@ def main(cfg: RetargetingConfig) -> None:
     if cfg.motion_data_config.robot_type != robot or cfg.motion_data_config.data_format != data_format:
         cfg.motion_data_config = MotionDataConfig(data_format=data_format, robot_type=robot)
 
+    # Named variant presets, applied before any retargeter config is read.
+    # tyro (the CLI parser) rejects value-form booleans on the server's
+    # version, so the mesh-only variant is one string flag instead of four
+    # boolean flags. The preset runs first; any explicitly passed CLI value
+    # still wins because tyro has already overwritten the fields.
+    if cfg.retargeter.variant == "mesh_only":
+        from dataclasses import replace
+
+        rt = cfg.retargeter
+        cfg.retargeter = replace(
+            rt,
+            body_anchor=replace(rt.body_anchor, enable=False),
+            trunk_orient=replace(rt.trunk_orient, enable=True),
+            mesh_terrain=replace(rt.mesh_terrain, enable=True),
+            activate_foot_sticking=False,
+        )
+        logger.info(
+            "variant=mesh_only: anchors OFF, trunk orientation ON (weight %.1f), "
+            "mesh terrain ON (source_scale %s), foot sticking OFF",
+            cfg.retargeter.trunk_orient.weight,
+            cfg.retargeter.mesh_terrain.source_scale,
+        )
+
     # Task-specific object setup: set default object_dir for climbing if not provided
     if task_type == "climbing" and cfg.task_config.object_dir is None:
         from dataclasses import replace

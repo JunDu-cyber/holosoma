@@ -164,6 +164,19 @@ def process_single_task(args):
         augmentation,
     ) = args
 
+    # Named variant presets (same as robot_retarget.main()).
+    if retargeter.variant == "mesh_only":
+        from dataclasses import replace
+
+        retargeter = replace(
+            retargeter,
+            body_anchor=replace(retargeter.body_anchor, enable=False),
+            trunk_orient=replace(retargeter.trunk_orient, enable=True),
+            mesh_terrain=replace(retargeter.mesh_terrain, enable=True),
+            activate_foot_sticking=False,
+        )
+        print("variant=mesh_only: anchors OFF, trunk ON, mesh terrain ON, sticking OFF")
+
     os.makedirs(save_dir, exist_ok=True)
     if task_type == "climbing":
         file_path = "/".join(file_path.split("/")[:-1])
