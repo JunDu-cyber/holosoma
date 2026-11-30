@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,90 @@ class SelfCollisionConfig:
 
 
 @dataclass(frozen=True)
+class BodyAnchorConfig:
+    """Direct placement anchors (Spine1 + toes) for climbing-with-terrain tasks.
+
+    Soft full-xyz position residuals on selected links. The interaction mesh
+    keeps the robot-scale SHAPE; these anchors place it in the world on the
+    real-scale terrain (root-relative retargeting). Set ``enable=False`` to
+    drop all global trajectory constraints (mesh-only placement variant).
+    """
+
+    enable: bool = True
+    """HEAD baseline: anchors on (only applied when a terrain walkable exists)."""
+
+    weight: float = 100.0
+    """Soft residual weight per anchored link."""
+
+
+@dataclass(frozen=True)
+class TrunkOrientConfig:
+    """Soft trunk-direction residual: R_base(q) @ e_const ~= d_h.
+
+    Designed for rigid-trunk robots (N2 has no waist): the robot trunk
+    direction is the base quaternion applied to a constant local axis, so the
+    residual Jacobian has only quaternion columns and tracks 2 DOF
+    (pitch+roll); the dominant z-term of a near-vertical target leaves yaw
+    almost free (no global heading constraint is introduced).
+
+    ``d_h`` is computed per frame from the demo joints as
+    normalize(to_joint - from_joint), which is invariant to the smpl_scale
+    preprocessing (uniform scale + z-shift).
+    """
+
+    enable: bool = False
+    """HEAD baseline: off."""
+
+    weight: float = 100.0
+    """Soft residual weight (dimensionless, unit-vector targets)."""
+
+    from_joint: str = "Hips"
+    """Demo joint at the pelvis end of the trunk vector (lafan: Hips idx 0)."""
+
+    to_joint: str = "Spine1"
+    """Demo joint at the lumbar end of the trunk vector (lafan: Spine1 idx 10)."""
+
+    e_const: tuple[float, float, float] | None = None
+    """Override robot trunk direction in the BASE frame (normalized at init).
+
+    None -> FK-computed pelvis-to-spine at identity:
+    normalize(xpos[Spine1] - 0.5*(xpos[L_hip_yaw] + xpos[R_hip_yaw])).
+    N2 yields ~(0.208, 0, 0.978) (12-degree neutral lumbar lean). Use (0,0,1)
+    to track the torso z-axis and remove the neutral-lean bias.
+    """
+
+    pelvis_links: tuple[str, str] | None = None
+    """Pelvis hinge bodies for the FK e_const. None -> robot constants
+    TRUNK_PELVIS_LINKS (n2: the two hip yaw links)."""
+
+
+@dataclass(frozen=True)
+class MeshTerrainConfig:
+    """Restore terrain surface points into the interaction mesh (OmniRetarget
+    recipe): source mesh = [s*H; T], target mesh = [R; T], with the SAME
+    terrain points in both meshes.
+
+    With T at real scale (scene_scale=1.0) the source mesh is geometrically
+    inconsistent by (1-s)*h in z (the s-scaled human foot sits below the
+    full-scale terrain top); the Laplacian then drives the target foot below
+    the surface and the hard non-penetration constraint pushes it back up, so
+    feet ride the terrain surface. Expected behavior, do not counter-tune.
+    """
+
+    enable: bool = False
+    """HEAD baseline: terrain excluded from the mesh (placement via anchors)."""
+
+    spacing: float = 0.20
+    """surface_points sampling spacing (af8fdd2 recipe value)."""
+
+    source_scale: Literal["world", "human"] = "world"
+    """Scale of terrain pts in the SOURCE mesh. "world" = scene_scale (real
+    scale; SAME points in both meshes, the new variant); "human" = smpl_scale
+    (77ffd2b two-scale mesh, for A/B). The TARGET mesh always uses
+    scene_scale."""
+
+
+@dataclass(frozen=True)
 class RetargeterConfig:
     """Configuration for retargeter parameters.
 
@@ -126,6 +211,15 @@ class RetargeterConfig:
 
     self_collision: SelfCollisionConfig = field(default_factory=SelfCollisionConfig)
     """Configuration for self-collision avoidance."""
+
+    body_anchor: BodyAnchorConfig = field(default_factory=BodyAnchorConfig)
+    """Configuration for direct placement anchors (Spine1 + toes)."""
+
+    trunk_orient: TrunkOrientConfig = field(default_factory=TrunkOrientConfig)
+    """Configuration for the soft trunk-direction residual."""
+
+    mesh_terrain: MeshTerrainConfig = field(default_factory=MeshTerrainConfig)
+    """Configuration for terrain surface points in the interaction mesh."""
 
     w_nominal_tracking_init: float = 5.0
     """Initial weight for nominal tracking cost."""

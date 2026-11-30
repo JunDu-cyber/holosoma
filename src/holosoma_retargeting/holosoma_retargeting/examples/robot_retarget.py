@@ -22,7 +22,7 @@ if str(src_root) not in sys.path:
     sys.path.insert(0, str(src_root))
 
 from holosoma_retargeting.config_types.data_type import DEMO_JOINTS_REGISTRY, MotionDataConfig  # noqa: E402
-from holosoma_retargeting.config_types.retargeter import RetargeterConfig  # noqa: E402
+from holosoma_retargeting.config_types.retargeter import MeshTerrainConfig, RetargeterConfig, TrunkOrientConfig  # noqa: E402
 from holosoma_retargeting.config_types.retargeting import RetargetingConfig  # noqa: E402
 from holosoma_retargeting.config_types.robot import RobotConfig  # noqa: E402
 from holosoma_retargeting.config_types.task import TaskConfig  # noqa: E402
@@ -319,6 +319,7 @@ def setup_object_data(
     task_config: TaskConfig,
     augmentation: bool,
     object_scale_augmented: np.ndarray | None = None,
+    mesh_terrain: MeshTerrainConfig | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, str | None]:
     """Setup object-specific data (ground, object mesh, climbing terrain).
     Args:
@@ -393,21 +394,46 @@ def setup_object_data(
                 # baked smpl-scale geometry, so fall back to it there.
                 scene_scale = float(payload.get("scene_scale", smpl_scale))
             walkable = spec.walkable
-            # Root-relative retargeting: the interaction mesh now carries ONLY
-            # the smpl_scale-scaled human shape (relative positions, reachable
-            # by the robot). Terrain points leave the mesh - with them came the
-            # Delaunay-neighbor blending that anchored the upper body to
-            # whatever surface points happened to be behind/below it (the
-            # "trunk pulled backward" artifact). World placement is handled by
-            # explicit position anchors (compute_body_anchor_targets) whose
-            # targets are translated, not scaled, to the real terrain.
-            object_local_pts_demo_original = np.zeros((0, 3))
-            object_local_pts_world = np.zeros((0, 3))
-            print(
-                f"terrain.json: {len(spec.boxes)} boxes, "
-                f"interaction mesh = human shape only (terrain via placement anchors), "
-                f"scene_scale={scene_scale:.4f}, smpl_scale={smpl_scale:.4f}"
-            )
+            mesh_cfg = mesh_terrain or MeshTerrainConfig()
+            if mesh_cfg.enable:
+                # OmniRetarget mesh recipe: terrain surface points join the
+                # interaction mesh (box-top grids at `spacing` plus a floor
+                # grid with the box footprints removed). source_scale "world"
+                # keeps the SAME real-scale points in the source and target
+                # meshes (mesh-only placement variant); "human" restores the
+                # 77ffd2b two-scale mesh for A/B. With "world" the source mesh
+                # is (1-s)*h inconsistent in z - the Laplacian then drives the
+                # target feet below the surface and the non-penetration
+                # constraint pushes them back up onto it (expected behavior).
+                pts = walkable.surface_points(
+                    spacing=mesh_cfg.spacing,
+                    ground_range=task_config.climbing_ground_range,
+                    ground_size=task_config.climbing_ground_size,
+                )
+                src_scale = scene_scale if mesh_cfg.source_scale == "world" else smpl_scale
+                object_local_pts_demo_original = pts * src_scale
+                object_local_pts_world = pts * scene_scale
+                print(
+                    f"terrain.json: {len(spec.boxes)} boxes, {len(pts)} surface points, "
+                    f"mesh terrain source_scale={mesh_cfg.source_scale} (x{src_scale:.4f}), "
+                    f"scene_scale={scene_scale:.4f}, smpl_scale={smpl_scale:.4f}"
+                )
+            else:
+                # Root-relative retargeting: the interaction mesh now carries ONLY
+                # the smpl_scale-scaled human shape (relative positions, reachable
+                # by the robot). Terrain points leave the mesh - with them came the
+                # Delaunay-neighbor blending that anchored the upper body to
+                # whatever surface points happened to be behind/below it (the
+                # "trunk pulled backward" artifact). World placement is handled by
+                # explicit position anchors (compute_body_anchor_targets) whose
+                # targets are translated, not scaled, to the real terrain.
+                object_local_pts_demo_original = np.zeros((0, 3))
+                object_local_pts_world = np.zeros((0, 3))
+                print(
+                    f"terrain.json: {len(spec.boxes)} boxes, "
+                    f"interaction mesh = human shape only (terrain via placement anchors), "
+                    f"scene_scale={scene_scale:.4f}, smpl_scale={smpl_scale:.4f}"
+                )
 
             # Stash for the auto-foot-lock wiring in main(): with a terrain
             # file the anchor z must be the terrain surface height under the
@@ -570,6 +596,36 @@ def _compute_q_init_base(
     return q_init_base
 
 
+def compute_trunk_orient_targets(
+    human_joints: np.ndarray,
+    demo_joints: list[str],
+    trunk_orient: TrunkOrientConfig,
+) -> np.ndarray | None:
+    """Per-frame demo trunk unit directions: normalize(to_joint - from_joint).
+
+    Invariant to the smpl_scale preprocessing (uniform scale + z-shift) and to
+    any global translation applied by initialize_robot_pose. Returns None
+    (disabled) when either demo joint is missing from DEMO_JOINTS.
+    """
+    if not trunk_orient.enable:
+        return None
+    try:
+        i_from = demo_joints.index(trunk_orient.from_joint)
+        i_to = demo_joints.index(trunk_orient.to_joint)
+    except ValueError as exc:
+        logger.warning(
+            "trunk-orient: demo joint '%s'/'%s' missing from DEMO_JOINTS; disabled (%s)",
+            trunk_orient.from_joint,
+            trunk_orient.to_joint,
+            exc,
+        )
+        return None
+    d = human_joints[:, i_to] - human_joints[:, i_from]
+    norm = np.linalg.norm(d, axis=1, keepdims=True)
+    norm[norm < 1e-9] = 1.0
+    return d / norm
+
+
 def convert_object_poses_to_mujoco_order(object_poses: np.ndarray) -> np.ndarray:
     """Convert object poses from [qw, qx, qy, qz, x, y, z] to MuJoCo order [x, y, z, qw, qx, qy, qz].
     Args:
@@ -613,6 +669,7 @@ def build_retargeter_kwargs_from_config(
         "visualize": retargeter_config.visualize,
         "debug": retargeter_config.debug,
         "w_nominal_tracking_init": retargeter_config.w_nominal_tracking_init,
+        "trunk_orient": retargeter_config.trunk_orient,
     }
     if task_type == "climbing":
         kwargs["nominal_tracking_tau"] = retargeter_config.nominal_tracking_tau
@@ -793,6 +850,7 @@ def main(cfg: RetargetingConfig) -> None:
         cfg.task_config,
         cfg.augmentation,
         object_scale_augmented=_OBJECT_SCALE_AUGMENTED,
+        mesh_terrain=cfg.retargeter.mesh_terrain,
     )
 
     # Create retargeter
@@ -825,6 +883,14 @@ def main(cfg: RetargetingConfig) -> None:
         save_dir,
         task_name,
         augmentation_translation=_AUGMENTATION_TRANSLATION,
+    )
+
+    # Trunk direction targets (no-yaw trunk orientation): per-frame unit
+    # vector normalize(to_joint - from_joint) from the preprocessed human
+    # joints - invariant to the smpl_scale preprocessing (uniform scale +
+    # z-shift) and to initialize_robot_pose's global re-rooting.
+    trunk_orient_targets = compute_trunk_orient_targets(
+        human_joints, retargeter.demo_joints, cfg.retargeter.trunk_orient
     )
 
     # Extract foot sticking sequences
@@ -878,7 +944,11 @@ def main(cfg: RetargetingConfig) -> None:
     # anchors (torso + toes, translated onto the real terrain) place it in the
     # world. Legacy tasks without terrain.json keep the terrain-in-mesh path.
     body_anchor_targets: dict[str, np.ndarray] = {}
-    if task_type == "climbing" and getattr(constants, "TERRAIN_WALKABLE", None) is not None:
+    if (
+        task_type == "climbing"
+        and getattr(constants, "TERRAIN_WALKABLE", None) is not None
+        and cfg.retargeter.body_anchor.enable
+    ):
         body_anchor_targets = compute_body_anchor_targets(
             constants, retargeter, human_joints, toe_names, smpl_scale, constants.TERRAIN_SCENE_SCALE
         )
@@ -901,6 +971,9 @@ def main(cfg: RetargetingConfig) -> None:
         original=not cfg.augmentation,
         dest_res_path=dest_res_path,
         body_anchor_targets=body_anchor_targets or None,
+        body_anchor_weight=cfg.retargeter.body_anchor.weight,
+        trunk_orient_targets=trunk_orient_targets,
+        trunk_orient_weight=cfg.retargeter.trunk_orient.weight,
     )
     logger.info("Retargeting complete. Results saved to: %s", dest_res_path)
 

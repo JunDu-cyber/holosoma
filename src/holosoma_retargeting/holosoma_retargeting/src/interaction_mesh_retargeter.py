@@ -16,7 +16,7 @@ from scipy.spatial.transform import Rotation  # type: ignore[import-untyped]
 from tqdm import tqdm
 from viser.extras import ViserUrdf  # type: ignore[import-not-found]
 
-from holosoma_retargeting.config_types.retargeter import FootLockConfig, SelfCollisionConfig
+from holosoma_retargeting.config_types.retargeter import FootLockConfig, SelfCollisionConfig, TrunkOrientConfig
 
 # Add src to path for direct execution
 src_path = Path(__file__).parent.parent / "src"
@@ -35,6 +35,13 @@ from utils import (  # type: ignore[import-not-found,no-redef]  # noqa: E402
     transform_points_world_to_local,
 )
 from viser_utils import create_motion_control_sliders  # type: ignore[import-not-found,no-redef]  # noqa: E402
+
+
+def _skew3(v: np.ndarray) -> np.ndarray:
+    """3x3 cross-product matrix [v]x such that [v]x @ u = v x u."""
+    return np.array(
+        [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
+    )
 
 
 class InteractionMeshRetargeter:
@@ -58,6 +65,7 @@ class InteractionMeshRetargeter:
         foot_sticking_tolerance: float = 1e-3,
         foot_lock: FootLockConfig | None = None,
         self_collision: SelfCollisionConfig | None = None,
+        trunk_orient: TrunkOrientConfig | None = None,
         visualize: bool = False,
         debug: bool = False,
         w_nominal_tracking_init: float = 5.0,
@@ -130,6 +138,11 @@ class InteractionMeshRetargeter:
         print("Loading robot model from: ", robot_xml_path)
 
         self.robot_data = mujoco.MjData(self.robot_model)
+        self._trunk_config = trunk_orient or TrunkOrientConfig()
+        self._trunk_enabled = self._trunk_config.enable
+        self._trunk_e_const = (
+            self._compute_trunk_e_const() if self._trunk_enabled else np.zeros(3)
+        )
         self._init_self_collision(self._self_collision_config)
 
         if self.robot_data.qpos.shape[0] > 7 + self.task_constants.ROBOT_DOF:
@@ -176,6 +189,80 @@ class InteractionMeshRetargeter:
         self.nominal_tracking_tau = nominal_tracking_tau
         self.track_nominal_indices = task_constants.NOMINAL_TRACKING_INDICES
         self.infeasible_holds = 0
+
+    def _compute_trunk_e_const(self) -> np.ndarray:
+        """Robot trunk direction in the BASE frame at identity.
+
+        Explicit config override, or FK-computed pelvis -> spine landmark
+        (the robot counterpart of the demo ``to_joint - from_joint`` vector).
+        Only valid for rigid-trunk robots (the spine chain must contain the
+        free joint only); a waisted robot needs an explicit ``e_const`` or a
+        link-level Jacobian formulation.
+        """
+        cfg = self._trunk_config
+        if cfg.e_const is not None:
+            e = np.asarray(cfg.e_const, dtype=float)
+            norm = np.linalg.norm(e)
+            if norm < 1e-9:
+                raise ValueError("trunk_orient.e_const must be non-zero")
+            return e / norm
+
+        spine_link = self.task_constants.JOINTS_MAPPING.get(cfg.to_joint)
+        if spine_link is None:
+            raise ValueError(
+                f"trunk_orient: to_joint {cfg.to_joint!r} missing from JOINTS_MAPPING; "
+                "provide trunk_orient.e_const explicitly"
+            )
+        pelvis_links = cfg.pelvis_links or tuple(
+            getattr(self.task_constants, "TRUNK_PELVIS_LINKS", ())
+        )
+        if len(pelvis_links) != 2:
+            raise ValueError(
+                "trunk_orient: no pelvis links for this robot; "
+                "provide trunk_orient.e_const explicitly"
+            )
+
+        def body_id(name: str) -> int:
+            bid = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, name)
+            if bid < 0:
+                raise ValueError(f"trunk_orient: body {name!r} not found in the loaded model")
+            return bid
+
+        spine_id = body_id(spine_link)
+        # Rigidity guard: every joint on the chain from the spine body up to
+        # the world must be the free joint (rigid trunk on the floating base).
+        cur = spine_id
+        while cur > 0:
+            if int(self.robot_model.body_jntnum[cur]) > 0:
+                jadr = int(self.robot_model.body_jntadr[cur])
+                if int(self.robot_model.jnt_type[jadr]) != int(mujoco.mjtJoint.mjJNT_FREE):
+                    raise ValueError(
+                        "trunk_orient: the spine body is not rigidly attached to the "
+                        "floating base (waisted robot) - the base-quaternion Jacobian is "
+                        "invalid; provide trunk_orient.e_const explicitly or use a "
+                        "link-level formulation"
+                    )
+            cur = int(self.robot_model.body_parentid[cur])
+
+        qpos_bak = np.copy(self.robot_data.qpos)
+        self.robot_data.qpos[:] = 0.0
+        mujoco.mj_forward(self.robot_model, self.robot_data)
+        pelvis = 0.5 * (
+            self.robot_data.xpos[body_id(pelvis_links[0])]
+            + self.robot_data.xpos[body_id(pelvis_links[1])]
+        )
+        e = self.robot_data.xpos[spine_id] - pelvis
+        self.robot_data.qpos[:] = qpos_bak
+        mujoco.mj_forward(self.robot_model, self.robot_data)
+        norm = np.linalg.norm(e)
+        if norm < 1e-9:
+            raise ValueError("trunk_orient: pelvis -> spine vector is zero")
+        return e / norm
+
+    def _trunk_rot(self, q: np.ndarray) -> np.ndarray:
+        """Rotation matrix of the base quaternion q[3:7] (wxyz, MuJoCo order)."""
+        w, x, y, z = q[3:7]
+        return Rotation.from_quat([x, y, z, w]).as_matrix()
 
     def _init_foot_lock(self, foot_lock: FootLockConfig | None) -> None:
         """Initialize foot lock configuration and normalize window mappings."""
@@ -474,6 +561,8 @@ class InteractionMeshRetargeter:
         dest_res_path=None,
         body_anchor_targets=None,
         body_anchor_weight=100.0,
+        trunk_orient_targets=None,
+        trunk_orient_weight=100.0,
     ):
         """
         The main function to retarget an entire motion sequence frame by frame.
@@ -497,6 +586,13 @@ class InteractionMeshRetargeter:
                 retargeting: the interaction mesh keeps the shape, these anchors
                 set the placement - typically the torso link and both toe links).
             body_anchor_weight (float): Soft residual weight per anchored link.
+            trunk_orient_targets (np.ndarray | None, optional): (num_frames, 3)
+                unit trunk directions of the demo (normalize(to_joint - from_joint))
+                per frame; each frame adds a soft residual
+                weight * ||R_base(q) @ e_const - target||^2. Direction-only
+                (pitch+roll); no global position or yaw constraint.
+            trunk_orient_weight (float): Soft residual weight for the trunk
+                direction (dimensionless, unit-vector targets).
 
         Returns:
             tuple: (retargeted_motions, obj_pts_demo_list, obj_pts_list, tetrahedra)
@@ -507,6 +603,10 @@ class InteractionMeshRetargeter:
                 assert len(tgt) == num_frames, (
                     f"body_anchor_targets['{link}'] length {len(tgt)} != num_frames {num_frames}"
                 )
+        if trunk_orient_targets is not None:
+            assert len(trunk_orient_targets) == num_frames, (
+                f"trunk_orient_targets length {len(trunk_orient_targets)} != num_frames {num_frames}"
+            )
         if isinstance(object_points_local_demo, list):
             assert len(object_points_local_demo) == num_frames, (
                 f"object_points_local_demo length {len(object_points_local_demo)} != num_frames {num_frames}"
@@ -595,6 +695,7 @@ class InteractionMeshRetargeter:
                     if body_anchor_targets
                     else None
                 )
+                trunk_i = trunk_orient_targets[i] if trunk_orient_targets is not None else None
                 q, cost = self.iterate(
                     q_locked=q_locked_list[i],
                     q_n=q,
@@ -610,6 +711,8 @@ class InteractionMeshRetargeter:
                     frame_idx=i,
                     body_anchor_targets_i=anchor_i,
                     body_anchor_weight=body_anchor_weight,
+                    trunk_target_i=trunk_i,
+                    trunk_weight=trunk_orient_weight,
                 )
                 if self.debug:
                     robot_link_positions = self._get_robot_link_positions(
@@ -703,6 +806,8 @@ class InteractionMeshRetargeter:
         frame_idx: int = 0,
         body_anchor_targets_i: dict[str, np.ndarray] | None = None,
         body_anchor_weight: float = 100.0,
+        trunk_target_i: np.ndarray | None = None,
+        trunk_weight: float = 100.0,
     ):
         """The main function to solve a single iteration of the DiffIK problem.
         Args:
@@ -874,6 +979,36 @@ class InteractionMeshRetargeter:
                 delta = target - p_A_dict[link]
                 obj_terms.append(body_anchor_weight * cp.sum_squares(J_A_dict[link] @ dqa - delta))
 
+        # Soft trunk-direction residual (no-yaw trunk orientation): keeps the
+        # rigid robot trunk (base quaternion applied to the pelvis->spine axis
+        # e_const) aligned with the per-frame human trunk direction without
+        # constraining the global base position or yaw. The Jacobian has
+        # non-zero columns only for the base quaternion; it is skipped when
+        # the quaternion is outside the optimized indices.
+        if self._trunk_enabled and trunk_target_i is not None:
+            d_r0 = self._trunk_rot(q) @ self._trunk_e_const
+            qw, qx, qy, qz = q[3:7]
+            # E(q) maps quaternion velocity to WORLD angular velocity:
+            # omega = 2 E q_dot with R_dot = [omega]x R. Verified numerically
+            # against MuJoCo 4.0 FK (xmat == Hamilton R(q) to 3e-16 and
+            # finite differences of xmat); NOTE the codebase's get_e_world
+            # helper has a sign error on the qx/qy/qz columns - get_e_body
+            # is the correct world-omega mapping.
+            e_mat = np.array(
+                [
+                    [-qx, qw, -qz, qy],
+                    [-qy, qz, qw, -qx],
+                    [-qz, -qy, qx, qw],
+                ]
+            )
+            # d_r_dot = omega x d_r = -[d_r]x (2 E q_dot)  =>  J_d = -2 [d_r]x E
+            j_d = -2.0 * _skew3(d_r0) @ e_mat  # (3, 4), cols = [qw_dot, qx_dot, qy_dot, qz_dot]
+            j_d_pad = np.zeros((3, self.nq_a))
+            qcols = np.arange(3, 7) - (7 + self.q_a_init_idx)
+            if qcols.min() >= 0 and qcols.max() < self.nq_a:
+                j_d_pad[:, qcols] = j_d
+            obj_terms.append(trunk_weight * cp.sum_squares(j_d_pad @ dqa - (trunk_target_i - d_r0)))
+
         obj_terms.append(cp.sum_squares(cp.multiply(sqrt_w3, lap_var - target_lap_vec)))
 
         # nominal tracking for selected indices
@@ -1043,6 +1178,8 @@ class InteractionMeshRetargeter:
         frame_idx: int = 0,
         body_anchor_targets_i: dict[str, np.ndarray] | None = None,
         body_anchor_weight: float = 100.0,
+        trunk_target_i: np.ndarray | None = None,
+        trunk_weight: float = 100.0,
     ):
         """Iterate the solver for multiple iterations."""
         last_cost = np.inf
@@ -1062,6 +1199,8 @@ class InteractionMeshRetargeter:
                 frame_idx=frame_idx,
                 body_anchor_targets_i=body_anchor_targets_i,
                 body_anchor_weight=body_anchor_weight,
+                trunk_target_i=trunk_target_i,
+                trunk_weight=trunk_weight,
             )
             if np.isclose(cost, last_cost):
                 break

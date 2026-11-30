@@ -176,6 +176,19 @@ class RobotConfig:
         doc="Get foot sticking links - use override if provided, else use robot_type default.",
     )
 
+    def _trunk_pelvis_links(self) -> tuple[str, str]:
+        """Pelvis hinge bodies used to compute the robot trunk direction
+        (pelvis -> spine landmark) at identity for the trunk-orientation
+        constraint. Rigid-trunk robots only."""
+        if self.robot_type == "n2":
+            return ("L_leg_hip_yaw_link", "R_leg_hip_yaw_link")
+        return ()
+
+    TRUNK_PELVIS_LINKS = property(
+        _trunk_pelvis_links,
+        doc="Get pelvis hinge links for the trunk-direction computation - robot_type default.",
+    )
+
     def _manual_lb(self) -> dict[str, float]:
         """Get manual lower bounds."""
         if self.manual_lb is not None:
