@@ -165,7 +165,7 @@ def process_single_task(args):
     ) = args
 
     # Named variant presets (same as robot_retarget.main()).
-    if retargeter.variant == "mesh_only":
+    if retargeter.variant in {"mesh_only", "mesh_lock", "mesh_lock_spine"}:
         from dataclasses import replace
 
         retargeter = replace(
@@ -175,7 +175,24 @@ def process_single_task(args):
             mesh_terrain=replace(retargeter.mesh_terrain, enable=True),
             activate_foot_sticking=False,
         )
-        print("variant=mesh_only: anchors OFF, trunk ON, mesh terrain ON, sticking OFF")
+        if retargeter.variant in {"mesh_lock", "mesh_lock_spine"}:
+            retargeter = replace(
+                retargeter,
+                foot_lock=replace(retargeter.foot_lock, auto_from_stance=True),
+            )
+        if retargeter.variant == "mesh_lock_spine":
+            # Weight not forced: dataclass default (100.0) or explicit CLI value.
+            retargeter = replace(
+                retargeter,
+                body_anchor=replace(
+                    retargeter.body_anchor, enable=True, links=("Spine1",), xy_only=True
+                ),
+            )
+        print(
+            f"variant={retargeter.variant}: "
+            f"anchors={'spine-xy' if retargeter.variant == 'mesh_lock_spine' else 'off'}, "
+            "trunk ON, mesh terrain ON, sticking OFF"
+        )
 
     os.makedirs(save_dir, exist_ok=True)
     if task_type == "climbing":
@@ -326,7 +343,8 @@ def process_single_task(args):
             and body_anchor_cfg.enable
         ):
             body_anchor_targets = compute_body_anchor_targets(
-                constants, retargeter, human_joints, toe_names, smpl_scale, constants.TERRAIN_SCENE_SCALE
+                constants, retargeter, human_joints, toe_names, smpl_scale, constants.TERRAIN_SCENE_SCALE,
+                anchor_names=body_anchor_cfg.links,
             )
 
         # Retarget motion
@@ -343,6 +361,7 @@ def process_single_task(args):
             dest_res_path=file_name,
             body_anchor_targets=body_anchor_targets or None,
             body_anchor_weight=body_anchor_cfg.weight,
+            body_anchor_xy_only=body_anchor_cfg.xy_only,
             trunk_orient_targets=trunk_orient_targets,
             trunk_orient_weight=trunk_orient_cfg.weight,
         )

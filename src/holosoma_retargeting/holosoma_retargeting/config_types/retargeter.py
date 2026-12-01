@@ -92,7 +92,15 @@ class BodyAnchorConfig:
     """HEAD baseline: anchors on (only applied when a terrain walkable exists)."""
 
     weight: float = 100.0
-    """Soft residual weight per anchored link."""
+    """Soft residual weight per anchored link (GMR precedent: pelvis position
+    weight ~100 vs rotation ~10)."""
+
+    links: tuple[str, ...] | None = None
+    """Demo joint names to anchor. None -> default set (Spine1 + both toes)."""
+
+    xy_only: bool = False
+    """Anchor residual in the ground plane only (drop the z row). Lets the
+    mesh + foot lock own the height while the anchor pins trunk x/y."""
 
 
 @dataclass(frozen=True)
@@ -203,6 +211,13 @@ class RetargeterConfig:
     step_size: float = 0.2
     """Trust region for each SQP iteration."""
 
+    lap_weight_scheme: Literal["uniform", "inverse_distance"] = "uniform"
+    """Laplacian weight scheme (Ho et al. 2010 uses inverse-distance weights;
+    the pipeline default is uniform). Inverse-distance down-weights distant
+    neighbors (e.g. terrain points far behind/below the torso), which reduces
+    the backward bias on the trunk rows at its source instead of fighting it
+    with anchors. Rows are normalized in both schemes."""
+
     visualize: bool = False
     """Whether to visualize the retargeting process."""
 
@@ -221,14 +236,14 @@ class RetargeterConfig:
     mesh_terrain: MeshTerrainConfig = field(default_factory=MeshTerrainConfig)
     """Configuration for terrain surface points in the interaction mesh."""
 
-    variant: Literal["baseline", "mesh_only"] = "baseline"
+    variant: Literal["baseline", "mesh_only", "mesh_lock", "mesh_lock_spine"] = "baseline"
     """Named preset applied at CLI load time (robot_retarget.main()):
-    "baseline" keeps every default; "mesh_only" enables the OmniRetarget
-    mesh-only placement variant - mesh_terrain.enable=True (source_scale
-    "world"), body_anchor.enable=False, trunk_orient.enable=True,
-    activate_foot_sticking=False. The preset is applied first, so explicit
-    CLI flags still override it (e.g. --retargeter.mesh-terrain.source-scale
-    human works on top of the preset). A single string flag also sidesteps
+    "baseline" keeps every default. "mesh_only" = mesh_terrain.enable=True,
+    body_anchor off, trunk_orient on, foot sticking off. "mesh_lock" =
+    mesh_only + foot_lock.auto_from_stance. "mesh_lock_spine" = mesh_lock +
+    a soft spine-only xy anchor (body_anchor links=("Spine1",), xy_only,
+    weight 100 - the literature-standard root fix for trunk position lag,
+    GMR pelvis-position precedent). A single string flag also sidesteps
     tyro not accepting value-form booleans on older versions."""
 
     w_nominal_tracking_init: float = 5.0

@@ -66,6 +66,7 @@ class InteractionMeshRetargeter:
         foot_lock: FootLockConfig | None = None,
         self_collision: SelfCollisionConfig | None = None,
         trunk_orient: TrunkOrientConfig | None = None,
+        lap_weight_scheme: str = "uniform",
         visualize: bool = False,
         debug: bool = False,
         w_nominal_tracking_init: float = 5.0,
@@ -117,6 +118,7 @@ class InteractionMeshRetargeter:
         # Setup weights and parameters
         self.laplacian_weights = 10
         self.smooth_weight = 0.2
+        self._lap_uniform = lap_weight_scheme != "inverse_distance"
         # Tolerance for foot sticking constraints in x, y.
         self.foot_sticking_tolerance = foot_sticking_tolerance
         self._init_foot_lock(foot_lock)
@@ -563,6 +565,7 @@ class InteractionMeshRetargeter:
         body_anchor_weight=100.0,
         trunk_orient_targets=None,
         trunk_orient_weight=100.0,
+        body_anchor_xy_only=False,
     ):
         """
         The main function to retarget an entire motion sequence frame by frame.
@@ -679,7 +682,9 @@ class InteractionMeshRetargeter:
 
                 # Create adjacency list and calculate target Laplacian coordinates
                 adj_list = get_adjacency_list(source_tetrahedra, len(source_vertices))
-                target_laplacian = calculate_laplacian_coordinates(source_vertices, adj_list)
+                target_laplacian = calculate_laplacian_coordinates(
+                    source_vertices, adj_list, uniform_weight=self._lap_uniform
+                )
 
                 # Run optimization
                 if original:
@@ -713,6 +718,7 @@ class InteractionMeshRetargeter:
                     body_anchor_weight=body_anchor_weight,
                     trunk_target_i=trunk_i,
                     trunk_weight=trunk_orient_weight,
+                    body_anchor_xy_only=body_anchor_xy_only,
                 )
                 if self.debug:
                     robot_link_positions = self._get_robot_link_positions(
@@ -808,6 +814,7 @@ class InteractionMeshRetargeter:
         body_anchor_weight: float = 100.0,
         trunk_target_i: np.ndarray | None = None,
         trunk_weight: float = 100.0,
+        body_anchor_xy_only: bool = False,
     ):
         """The main function to solve a single iteration of the DiffIK problem.
         Args:
@@ -848,7 +855,7 @@ class InteractionMeshRetargeter:
         robot_pts_local = np.array([p_OC_dict[k] for k in robot_link_keys])
         vertices = np.vstack([robot_pts_local, obj_pts_local])  # (V x 3)
 
-        L = calculate_laplacian_matrix(vertices, adj_list)  # (V x V), EXPECT SPARSE OR SMALL
+        L = calculate_laplacian_matrix(vertices, adj_list, uniform_weight=self._lap_uniform)  # (V x V), EXPECT SPARSE OR SMALL
         if not sp.issparse(L):
             L = sp.csr_matrix(L)
 
@@ -977,7 +984,14 @@ class InteractionMeshRetargeter:
             )
             for link, target in body_anchor_targets_i.items():
                 delta = target - p_A_dict[link]
-                obj_terms.append(body_anchor_weight * cp.sum_squares(J_A_dict[link] @ dqa - delta))
+                if body_anchor_xy_only:
+                    # Ground-plane-only anchor: pins trunk x/y, leaves z to the
+                    # mesh + foot lock and yaw to the trunk direction residual.
+                    obj_terms.append(
+                        body_anchor_weight * cp.sum_squares(J_A_dict[link][:2] @ dqa - delta[:2])
+                    )
+                else:
+                    obj_terms.append(body_anchor_weight * cp.sum_squares(J_A_dict[link] @ dqa - delta))
 
         # Soft trunk-direction residual (no-yaw trunk orientation): keeps the
         # rigid robot trunk (base quaternion applied to the pelvis->spine axis
@@ -1180,6 +1194,7 @@ class InteractionMeshRetargeter:
         body_anchor_weight: float = 100.0,
         trunk_target_i: np.ndarray | None = None,
         trunk_weight: float = 100.0,
+        body_anchor_xy_only: bool = False,
     ):
         """Iterate the solver for multiple iterations."""
         last_cost = np.inf
@@ -1201,6 +1216,7 @@ class InteractionMeshRetargeter:
                 body_anchor_weight=body_anchor_weight,
                 trunk_target_i=trunk_target_i,
                 trunk_weight=trunk_weight,
+                body_anchor_xy_only=body_anchor_xy_only,
             )
             if np.isclose(cost, last_cost):
                 break

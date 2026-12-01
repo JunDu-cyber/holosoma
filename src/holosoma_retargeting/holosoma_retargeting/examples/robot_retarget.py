@@ -491,6 +491,7 @@ def compute_body_anchor_targets(
     toe_names: list[str],
     smpl_scale: float,
     scene_scale: float,
+    anchor_names: tuple[str, ...] | None = None,
 ) -> dict[str, np.ndarray]:
     """Direct placement anchors for root-relative retargeting.
 
@@ -508,16 +509,17 @@ def compute_body_anchor_targets(
         xy_target = H_xy / smpl_scale * scene_scale
         z_target  = H_z + (1 - smpl_scale) * height_at(xy) * scene_scale
 
-    Anchored links: the torso (Spine1) and both toes, whenever the format's
-    JOINTS_MAPPING provides them. Returns {robot link name: (T, 3) targets};
-    empty when the task has no terrain.json (legacy tasks keep the old
-    terrain-in-mesh behavior).
+    Anchored links: the torso (Spine1) and both toes by default (or the
+    ``anchor_names`` subset), whenever the format's JOINTS_MAPPING provides
+    them. Returns {robot link name: (T, 3) targets}; empty when the task has
+    no terrain.json (legacy tasks keep the old terrain-in-mesh behavior).
     """
     walkable = getattr(constants, "TERRAIN_WALKABLE", None)
     if walkable is None:
         return {}
     anchors: dict[str, np.ndarray] = {}
-    for name in ("Spine1", *toe_names):
+    names = tuple(anchor_names) if anchor_names is not None else ("Spine1", *toe_names)
+    for name in names:
         if name not in constants.JOINTS_MAPPING:
             continue
         idx = retargeter.demo_joints.index(name)
@@ -670,6 +672,7 @@ def build_retargeter_kwargs_from_config(
         "debug": retargeter_config.debug,
         "w_nominal_tracking_init": retargeter_config.w_nominal_tracking_init,
         "trunk_orient": retargeter_config.trunk_orient,
+        "lap_weight_scheme": retargeter_config.lap_weight_scheme,
     }
     if task_type == "climbing":
         kwargs["nominal_tracking_tau"] = retargeter_config.nominal_tracking_tau
@@ -822,10 +825,8 @@ def main(cfg: RetargetingConfig) -> None:
 
     # Named variant presets, applied before any retargeter config is read.
     # tyro (the CLI parser) rejects value-form booleans on the server's
-    # version, so the mesh-only variant is one string flag instead of four
-    # boolean flags. The preset runs first; any explicitly passed CLI value
-    # still wins because tyro has already overwritten the fields.
-    if cfg.retargeter.variant == "mesh_only":
+    # version, so variants are one string flag instead of boolean flag sets.
+    if cfg.retargeter.variant in {"mesh_only", "mesh_lock", "mesh_lock_spine"}:
         from dataclasses import replace
 
         rt = cfg.retargeter
@@ -836,11 +837,34 @@ def main(cfg: RetargetingConfig) -> None:
             mesh_terrain=replace(rt.mesh_terrain, enable=True),
             activate_foot_sticking=False,
         )
+        if cfg.retargeter.variant in {"mesh_lock", "mesh_lock_spine"}:
+            cfg.retargeter = replace(
+                cfg.retargeter,
+                foot_lock=replace(cfg.retargeter.foot_lock, auto_from_stance=True),
+            )
+        if cfg.retargeter.variant == "mesh_lock_spine":
+            # Literature-standard root fix (GMR pelvis-position weight ~100):
+            # soft spine-only xy anchor - pins trunk x/y, leaves z to the
+            # mesh+lock and yaw to the trunk direction residual. The weight
+            # is NOT forced here: the dataclass default (100.0) or an
+            # explicit CLI value (--retargeter.body-anchor.weight) applies.
+            cfg.retargeter = replace(
+                cfg.retargeter,
+                body_anchor=replace(
+                    cfg.retargeter.body_anchor,
+                    enable=True,
+                    links=("Spine1",),
+                    xy_only=True,
+                ),
+            )
         logger.info(
-            "variant=mesh_only: anchors OFF, trunk orientation ON (weight %.1f), "
-            "mesh terrain ON (source_scale %s), foot sticking OFF",
+            "variant=%s: anchors=%s, trunk orientation ON (weight %.1f), mesh terrain ON "
+            "(source_scale %s), foot sticking OFF, foot lock auto=%s",
+            cfg.retargeter.variant,
+            "spine-xy" if cfg.retargeter.variant == "mesh_lock_spine" else "off",
             cfg.retargeter.trunk_orient.weight,
             cfg.retargeter.mesh_terrain.source_scale,
+            cfg.retargeter.foot_lock.auto_from_stance,
         )
 
     # Task-specific object setup: set default object_dir for climbing if not provided
@@ -973,7 +997,8 @@ def main(cfg: RetargetingConfig) -> None:
         and cfg.retargeter.body_anchor.enable
     ):
         body_anchor_targets = compute_body_anchor_targets(
-            constants, retargeter, human_joints, toe_names, smpl_scale, constants.TERRAIN_SCENE_SCALE
+            constants, retargeter, human_joints, toe_names, smpl_scale, constants.TERRAIN_SCENE_SCALE,
+            anchor_names=cfg.retargeter.body_anchor.links,
         )
         logger.info("Body placement anchors: %s", ", ".join(body_anchor_targets))
 
@@ -995,6 +1020,7 @@ def main(cfg: RetargetingConfig) -> None:
         dest_res_path=dest_res_path,
         body_anchor_targets=body_anchor_targets or None,
         body_anchor_weight=cfg.retargeter.body_anchor.weight,
+        body_anchor_xy_only=cfg.retargeter.body_anchor.xy_only,
         trunk_orient_targets=trunk_orient_targets,
         trunk_orient_weight=cfg.retargeter.trunk_orient.weight,
     )
